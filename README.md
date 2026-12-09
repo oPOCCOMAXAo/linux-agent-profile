@@ -24,11 +24,62 @@ Repeated setup keeps account IDs and existing profile files, and repairs profile
 
 Part 2 uses an existing SSH server. The server must already run and listen on `127.0.0.1:22`. Setup does not install packages, start or reconfigure the server, or change its policy. A connection to port 22 proves reachability only; it does not prove profile login works.
 
+### Example: local-only SSH server on Ubuntu/Kubuntu
+
+Install the server if needed, then edit its configuration:
+
+```sh
+sudo apt install openssh-server
+sudoedit /etc/ssh/sshd_config
+```
+
+Use these listener settings:
+
+```text
+Port 22
+ListenAddress 127.0.0.1
+```
+
+Ubuntu also reads `/etc/ssh/sshd_config.d/*.conf` before the rest of this file. Remove other `Port` and `ListenAddress` settings from the main file and its included files; those settings can add listeners, so do not only append this example. If `ssh.socket` is active, configure it with the drop-in below. Check all `ssh.socket` drop-ins; none may add other listeners.
+
+Validate the configuration. Do not continue if this reports an error:
+
+```sh
+sudo sshd -t
+```
+
+If `ssh.socket` is active, create or update the drop-in:
+
+```sh
+sudo install -d /etc/systemd/system/ssh.socket.d
+sudoedit /etc/systemd/system/ssh.socket.d/override.conf
+```
+
+```ini
+[Socket]
+ListenStream=
+ListenStream=127.0.0.1:22
+```
+
+Restart the active unit:
+
+```sh
+if systemctl is-active --quiet ssh.socket; then
+    sudo systemctl daemon-reload
+    sudo systemctl restart ssh.socket
+else
+    sudo systemctl restart ssh.service
+fi
+sudo ss -ltn 'sport = :22'
+```
+
+The output should show only `127.0.0.1:22`. This allows SSH connections from this machine only, not from other machines.
+
 From your normal shell, run setup with `sudo`, then connect as the profile:
 
 ```sh
 sudo ./scripts/linux-agent-profile.py setup work
-ssh -o IdentitiesOnly=yes -i ~/.ssh/id_ed25519_linux_agent_profile work@localhost
+ssh -o IdentitiesOnly=yes -i ~/.ssh/id_ed25519_linux_agent_profile work@127.0.0.1
 ```
 
 When run with `sudo`, setup validates `SUDO_USER` and `SUDO_UID`. They must identify the same local account that called `sudo`. The private key stays in that account's home directory. If you run setup directly as root, the key belongs in root's home directory from the account database, normally `/root/.ssh/id_ed25519_linux_agent_profile`. Run `ssh` as the same account that ran setup.
