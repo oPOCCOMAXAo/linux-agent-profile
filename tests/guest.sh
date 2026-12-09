@@ -41,8 +41,13 @@ profiles=$state/profiles
 scratch=/run/linux-agent-profile-tests
 mkdir -m 0700 "$scratch"
 printf '%s\n' "$LAP_TEST_TOKEN" >"$scratch/guest-token"
+# Keep later directory moves from copying image files and changing their inodes.
+mv /home "$scratch/image-home"
+cp -a "$scratch/image-home" /home
+rm -rf "$scratch/image-home"
 wrapped=
 children=
+sshd_pid=
 state_lock=/nonexistent-lap-test-lock
 
 restore_command() {
@@ -58,6 +63,10 @@ guest_cleanup() {
     for child in $children; do
         kill "$child" 2>/dev/null || :
     done
+    if [ -n "$sshd_pid" ]; then
+        kill "$sshd_pid" 2>/dev/null || :
+        wait "$sshd_pid" 2>/dev/null || :
+    fi
     restore_command
     exit "$guest_status"
 }
@@ -78,6 +87,9 @@ no_password_output() {
     if [ -s "$scratch/secrets" ] &&
         grep -Fq -f "$scratch/secrets" "$@"; then
         fail 'A command printed password data.'
+    fi
+    if grep -Eq -- '-----BEGIN .*PRIVATE KEY-----' "$@"; then
+        fail 'A command printed a private key.'
     fi
 }
 
@@ -116,7 +128,7 @@ snapshot() {
         for snapshot_path do
             if [ -e "$snapshot_path" ] || [ -L "$snapshot_path" ]; then
                 find "$snapshot_path" ! -path "$state_lock" \
-                    -printf '%p|%y|%m|%U|%G|%s|%T@|%C@|%l\n' | sort
+                    -printf '%p|%y|%m|%U|%G|%i|%s|%T@|%C@|%l\n' | sort
                 tar --sort=name --exclude="$state_lock" --exclude="${state_lock#/}" \
                     -cf "$scratch/tree.tar" -- "$snapshot_path" 2>/dev/null
                 sha256sum "$scratch/tree.tar"
@@ -138,9 +150,9 @@ unchanged() {
 reject_unchanged() {
     reject_description=$1
     shift
-    snapshot "$scratch/before" /home "$state"
+    snapshot "$scratch/before" /home /root "$state"
     expect fail "$reject_description" "$python_program" "$@"
-    snapshot "$scratch/after" /home "$state"
+    snapshot "$scratch/after" /home /root "$state"
     unchanged "$scratch/before" "$scratch/after" "$reject_description changed data"
 }
 
@@ -258,6 +270,10 @@ wrap_command() {
 [ -f "$python_program" ] || fail 'The Python production script is absent.'
 /bin/sh "$tests/check.sh"
 [ -x "$python_program" ] || fail 'The Python production script is not executable.'
+# shellcheck source=tests/fixtures/ssh-support.sh
+. "$tests/fixtures/ssh-support.sh"
+ssh_fixture_start
+/usr/bin/python3 -I -B "$tests/fixtures/ssh-security-regressions.py" "$python_program" identity
 uid_min=$(awk '$1 == "UID_MIN" {print $2; exit}' /etc/login.defs)
 [ -n "$uid_min" ] || fail 'UID_MIN is absent.'
 snapshot "$scratch/interface-before" /home "$state"
@@ -288,6 +304,11 @@ ok 'syntax, ShellCheck, interface, name errors, and root checks'
 
 expect 0 'absent disown' "$python_program" disown lap_absent
 [ ! -e "$state" ] && [ ! -L "$state" ] || fail 'Absent disown created state.'
+reject_ssh_unchanged 'invalid caller before state initialization' \
+    env SUDO_UID=0 "$python_program" setup lap_bad_initial_caller
+[ ! -e "$state" ] && [ ! -L "$state" ] || fail 'Invalid caller created state.'
+[ ! -e "$caller_key" ] || fail 'Invalid caller generated a private key.'
+wrap_command ssh-keygen ssh-keygen-caller.sh
 before_record
 for index in 1 2 3; do
     "$python_program" setup work >"$scratch/fresh-$index.out" 2>"$scratch/fresh-$index.err" &
@@ -311,6 +332,8 @@ before_record
 expect 0 'first pet setup through Python' /usr/bin/python3 -I -B "$python_program" setup pet
 new_record
 pet_record=$record
+restore_command
+[ -s "$ssh_public/keygen-audit" ] || fail 'Caller key operations were not checked.'
 new_account_ok work
 new_account_ok pet
 [ "$(id -u work)" != "$(id -u pet)" ] || fail 'Duplicate profile UIDs.'
@@ -828,4 +851,9 @@ for fault_profile in lap_after lap_after_data; do
     fi
 done
 ok 'failures before and after a trusted record, and explicit recovery'
+# shellcheck source=tests/fixtures/ssh-cases.sh
+. "$tests/fixtures/ssh-cases.sh"
+/usr/bin/python3 -I -B "$tests/fixtures/ssh-acceptance-extra.py" \
+    "$python_program" "$tests" "$scratch" "$caller" "$caller_key" "$ssh_public/known_hosts"
+/usr/bin/python3 -I -B "$tests/fixtures/ssh-security-regressions.py" "$python_program" cases
 printf 'All disposable Ubuntu 26.04 tests passed.\n'

@@ -1,0 +1,20 @@
+Port 22
+ListenAddress 127.0.0.1
+ListenAddress ::1
+HostKey /run/linux-agent-profile-tests/ssh-host-key
+PidFile /run/linux-agent-profile-tests/sshd.pid
+UsePAM yes
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+PermitEmptyPasswords no
+PermitRootLogin prohibit-password
+StrictModes yes
+AuthorizedKeysFile .ssh/authorized_keys
+UseDNS no
+PrintMotd no
+PrintLastLog no
+LogLevel VERBOSE
+# The suite makes repeated banner-only prerequisite checks.
+PerSourcePenalties no

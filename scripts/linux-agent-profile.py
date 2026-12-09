@@ -1,15 +1,21 @@
 #!/usr/bin/python3 -ISB
 
+import base64
+import binascii
+import ctypes
 import datetime
 import errno
 import fcntl
 import os
 import re
+import shlex
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import ExitStack, contextmanager
 
 STATE = "/var/lib/linux-agent-profile"
@@ -21,20 +27,50 @@ TOOLS = {
     "useradd": "/usr/sbin/useradd",
     "usermod": "/usr/sbin/usermod",
     "chage": "/usr/bin/chage",
+    "ssh": "/usr/bin/ssh",
+    "ssh-keygen": "/usr/bin/ssh-keygen",
 }
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+RENAME_NOREPLACE = 1
+KEY_NAME = "id_ed25519_linux_agent_profile"
+KEY_COMMENT = b"linux-agent-profile"
+KEY_OPTIONS = b'from="127.0.0.1,::1"'
+SSH_DEADLINE = 3
 USAGE = """Usage: linux-agent-profile.py setup <profile>
        linux-agent-profile.py own <profile>
        linux-agent-profile.py disown <profile>
        linux-agent-profile.py help
 
-setup   Create or repair a managed account and its private home.
+setup   Create or repair a managed account, its home, and caller SSH access.
 own     Register an existing regular local account without changing it.
 disown  Remove the record without changing the account or its files.
 
 Names must match [a-z][a-z0-9_-]{0,31}; root is not allowed.
 setup, own, and disown require root. Help also accepts -h and --help.
+
+setup requires ssh, ssh-keygen, and an SSH server already running on
+127.0.0.1:22. The server must permit public-key authentication through
+~/.ssh/authorized_keys. Its SSH and PAM account policies must permit the
+password-locked profile account. setup does not repair the server or unlock
+the password. A server banner does not prove that login will succeed.
+
+Under sudo, SUDO_USER and SUDO_UID must identify the same account.
+Otherwise setup uses the process user; direct root uses root. The account
+database supplies the caller's home and primary group, not HOME or USER.
+setup keeps caller account settings and groups unchanged. The caller and
+profile must be different accounts. No sudo access is added to the profile.
+
+The caller key is ~/.ssh/id_ed25519_linux_agent_profile, with a .pub file.
+setup creates an Ed25519 key without a passphrase only if both files are
+absent. It reuses a valid key and can restore a missing public file.
+It rejects invalid, encrypted, mismatched, or public-only keys.
+Access is limited to 127.0.0.1 and ::1; shell and forwarding remain available.
+Conflicting authorization for the same key requires manual correction.
+Host-key checks are unchanged. disown does not revoke SSH access.
+
+Run sudo linux-agent-profile.py setup <profile>, then run the printed ssh
+command as the caller, without sudo. setup does not test an SSH login.
 """
 
 
@@ -48,6 +84,7 @@ class UsageError(ProfileError):
 
 class Identity:
     def __init__(self, entry, group):
+        self.name = os.fsdecode(entry[0])
         self.password = entry[1]
         self.uid = int(entry[2])
         self.gid = int(entry[3])
@@ -79,7 +116,7 @@ def require_tools(command):
     if command in ("setup", "own"):
         names.append("getent")
     if command == "setup":
-        names.extend(("id", "useradd", "usermod", "chage"))
+        names.extend(("id", "useradd", "usermod", "chage", "ssh", "ssh-keygen"))
     for name in names:
         require_executable(TOOLS[name])
     if command == "setup":
@@ -426,6 +463,654 @@ def system_entries(database, key=None):
     return entries
 
 
+def home_components(home):
+    path = os.fsdecode(home)
+    parts = path.split("/")
+    if (
+        not path.startswith("/")
+        or len(parts) < 2
+        or any(part in ("", ".", "..") for part in parts[1:])
+    ):
+        raise ProfileError("The account home must be a safe absolute directory path.")
+    return parts[1:]
+
+
+def load_caller():
+    sudo = any(name.startswith("SUDO_") for name in os.environ)
+    if sudo:
+        name = os.environ.get("SUDO_USER", "")
+        uid = os.fsencode(os.environ.get("SUDO_UID", ""))
+        if not name or any(char in name for char in "\0:\r\n") or not valid_id(uid):
+            raise ProfileError(
+                "SUDO_USER and SUDO_UID must identify one caller account."
+            )
+        entries = system_entries("passwd", name)
+    else:
+        uid = str(os.getuid()).encode("ascii")
+        entries = system_entries("passwd", uid)
+        name = os.fsdecode(entries[0][0]) if len(entries) == 1 else ""
+    if (
+        len(entries) != 1
+        or len(entries[0]) != 7
+        or entries[0][0] != os.fsencode(name)
+        or entries[0][2] != uid
+        or not valid_id(entries[0][3])
+        or system_entries("passwd", uid) != entries
+        or system_entries("passwd", name) != entries
+    ):
+        raise ProfileError("The caller name and UID do not match one account entry.")
+    matching = [
+        entry
+        for entry in system_entries("passwd")
+        if entry[0] == entries[0][0]
+        or (len(entry) >= 3 and same_id(entry[2], int(uid)))
+    ]
+    if matching != entries:
+        raise ProfileError("The caller account identity is ambiguous.")
+    matching = [
+        entry
+        for entry in local_entries("passwd")
+        if entry[0] == entries[0][0]
+        or (len(entry) >= 3 and same_id(entry[2], int(uid)))
+    ]
+    if matching != entries:
+        raise ProfileError(
+            "The caller must match one local /etc/passwd name and UID "
+            "with the same system account settings."
+        )
+    home_components(entries[0][5])
+    return Identity(entries[0], None)
+
+
+def check_ssh_server():
+    deadline = time.monotonic() + SSH_DEADLINE
+    try:
+        with socket.create_connection(("127.0.0.1", 22), timeout=SSH_DEADLINE) as peer:
+            data = b""
+            total = 0
+            while total < 8192:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                peer.settimeout(remaining)
+                part = peer.recv(min(512, 8192 - total))
+                if not part:
+                    break
+                total += len(part)
+                data += part
+                while b"\n" in data:
+                    line, data = data.split(b"\n", 1)
+                    if line.startswith(b"SSH-"):
+                        if len(line) <= 254 and re.fullmatch(
+                            rb"SSH-(?:2\.0|1\.99)-[!-~]+(?: [ -~]*)?\r?", line
+                        ):
+                            return
+                        raise ProfileError("Invalid SSH server banner on 127.0.0.1:22.")
+    except OSError:
+        pass
+    raise ProfileError(
+        "No SSH server banner on 127.0.0.1:22 within the short deadline. "
+        "Start or correct the SSH server before setup."
+    )
+
+
+def write_all(fd, data):
+    offset = 0
+    while offset < len(data):
+        count = os.write(fd, data[offset:])
+        if count == 0:
+            raise ProfileError("Cannot complete the file write.")
+        offset += count
+
+
+def system_error(error):
+    path = f" ({error.filename!r})" if error.filename is not None else ""
+    return f"System operation failed{path}: {error.strerror or 'I/O error'}."
+
+
+def run_as(identity, operation, *arguments, directory_fds=()):
+    for fd in directory_fds:
+        metadata = os.fstat(fd)
+        if (
+            not stat.S_ISDIR(metadata.st_mode)
+            or metadata.st_uid != identity.uid
+            or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
+        ):
+            raise ProfileError("The SSH worker requires a user-owned read-only directory.")
+    read_fd, write_fd = os.pipe()
+    try:
+        pid = os.fork()
+    except BaseException:
+        os.close(read_fd)
+        os.close(write_fd)
+        raise
+    if pid == 0:
+        try:
+            try:
+                # Only checked read-only directories may cross the privilege boundary.
+                for name in os.listdir("/proc/self/fd"):
+                    fd = int(name)
+                    if fd > 2 and fd != write_fd and fd not in directory_fds:
+                        try:
+                            os.close(fd)
+                        except OSError as error:
+                            if error.errno != errno.EBADF:
+                                raise
+                os.chdir("/")
+                os.setgroups([])
+                os.setresgid(identity.gid, identity.gid, identity.gid)
+                os.setresuid(identity.uid, identity.uid, identity.uid)
+                result = b"0" + operation(*arguments)
+            except ProfileError as error:
+                result = b"1" + str(error).encode("utf-8", "replace")
+            except OSError as error:
+                result = b"1" + system_error(error).encode("utf-8", "replace")
+            write_all(write_fd, result[:8192])
+            os._exit(0)
+        finally:
+            os._exit(1)
+    os.close(write_fd)
+    try:
+        result = b""
+        while len(result) <= 8192:
+            part = os.read(read_fd, 8193 - len(result))
+            if not part:
+                break
+            result += part
+    finally:
+        os.close(read_fd)
+        _, status = os.waitpid(pid, 0)
+    if status != 0 or not result or len(result) > 8192:
+        raise ProfileError("The SSH file worker did not complete.")
+    if result[:1] != b"0":
+        raise ProfileError(result[1:].decode("utf-8", "replace"))
+    return result[1:]
+
+
+@contextmanager
+def user_home(identity, home):
+    with ExitStack() as stack:
+        fd = stack.enter_context(opened_directory("/"))
+        check_parent(fd, "/")
+        bindings = []
+        parts = home_components(home)
+        for index, name in enumerate(parts):
+            parent_fd = fd
+            fd = stack.enter_context(opened_directory(name, parent_fd))
+            metadata = os.fstat(fd)
+            owners = (identity.uid,) if index == len(parts) - 1 else (0, identity.uid)
+            if metadata.st_uid not in owners or stat.S_IMODE(metadata.st_mode) & 0o022:
+                raise ProfileError(
+                    "The account home and its parents must have safe owners "
+                    "and must not be writable by group or others."
+                )
+            bindings.append((parent_fd, name, fd))
+        yield fd
+        for parent_fd, name, fd in bindings:
+            check_same_file(fd, path_metadata(name, parent_fd), os.fsdecode(home))
+
+
+def check_caller_home(identity):
+    with user_home(identity, identity.home):
+        return b""
+
+
+def check_user_file(metadata, name, identity):
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_nlink != 1
+        or metadata.st_uid != identity.uid
+    ):
+        raise ProfileError(
+            f"{name} must be a regular, single-link file owned by {identity.name}; "
+            "symlinks are not allowed."
+        )
+
+
+def file_version(metadata):
+    if metadata is None:
+        return None
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
+def check_user_binding(directory_fd, name, metadata):
+    if file_version(path_metadata(name, directory_fd)) != file_version(metadata):
+        raise ProfileError(f"SSH path changed during the operation: {name}")
+
+
+def read_user_file(directory_fd, name, identity, limit=1048576):
+    metadata = path_metadata(name, directory_fd)
+    if metadata is None:
+        return None, None
+    check_user_file(metadata, name, identity)
+    fd = os.open(name, os.O_RDONLY | FILE_FLAGS, dir_fd=directory_fd)
+    try:
+        check_same_file(fd, metadata, name)
+        check_user_file(os.fstat(fd), name, identity)
+        if metadata.st_size > limit:
+            raise ProfileError(f"SSH file is too large: {name}")
+        data = b""
+        while len(data) <= limit:
+            part = os.read(fd, min(65536, limit + 1 - len(data)))
+            if not part:
+                break
+            data += part
+        if len(data) > limit or file_version(os.fstat(fd)) != file_version(metadata):
+            raise ProfileError(f"SSH file changed or is too large: {name}")
+        check_user_binding(directory_fd, name, metadata)
+        return data, metadata
+    finally:
+        os.close(fd)
+
+
+def set_user_mode(fd, identity, mode):
+    metadata = os.fstat(fd)
+    if metadata.st_uid != identity.uid:
+        raise ProfileError("SSH path ownership changed during the operation.")
+    if metadata.st_gid != identity.gid:
+        os.fchown(fd, -1, identity.gid)
+    if stat.S_IMODE(os.fstat(fd).st_mode) != mode:
+        os.fchmod(fd, mode)
+
+
+def fix_user_file(directory_fd, name, metadata, identity, mode):
+    check_user_binding(directory_fd, name, metadata)
+    fd = os.open(name, os.O_RDONLY | FILE_FLAGS, dir_fd=directory_fd)
+    try:
+        check_same_file(fd, metadata, name)
+        check_user_file(os.fstat(fd), name, identity)
+        set_user_mode(fd, identity, mode)
+        os.fsync(fd)
+        check_user_file(os.fstat(fd), name, identity)
+        check_same_file(fd, path_metadata(name, directory_fd), name)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def ssh_directory(home_fd, identity, create=False):
+    metadata = path_metadata(".ssh", home_fd)
+    if metadata is None:
+        if not create:
+            yield None
+            return
+        os.mkdir(".ssh", 0o700, dir_fd=home_fd)
+        os.fsync(home_fd)
+    with opened_directory(".ssh", home_fd) as fd:
+        if metadata is not None:
+            check_same_file(fd, metadata, ".ssh")
+        if os.fstat(fd).st_uid != identity.uid:
+            raise ProfileError(f".ssh must be owned by {identity.name}.")
+        yield fd
+        check_same_file(fd, path_metadata(".ssh", home_fd), ".ssh")
+
+
+@contextmanager
+def ssh_workspace(ssh_fd, identity):
+    name = ".linux-agent-profile." + os.urandom(16).hex()
+    os.mkdir(name, 0o700, dir_fd=ssh_fd)
+    try:
+        with opened_directory(name, ssh_fd) as fd:
+            set_user_mode(fd, identity, 0o700)
+            try:
+                yield fd
+            finally:
+                for leaf in ("key", "key.pub", "authorized_keys"):
+                    try:
+                        os.unlink(leaf, dir_fd=fd)
+                    except FileNotFoundError:
+                        pass
+    finally:
+        os.rmdir(name, dir_fd=ssh_fd)
+
+
+def write_user_file(directory_fd, name, data, identity, mode):
+    fd = os.open(
+        name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | FILE_FLAGS,
+        mode,
+        dir_fd=directory_fd,
+    )
+    try:
+        set_user_mode(fd, identity, mode)
+        write_all(fd, data)
+        os.fsync(fd)
+        check_user_file(os.fstat(fd), name, identity)
+    finally:
+        os.close(fd)
+
+
+def run_keygen(directory_fd, arguments, pass_fds=()):
+    try:
+        # /proc pins cwd to the open directory even if its name is changed.
+        result = subprocess.run(
+            [TOOLS["ssh-keygen"], *arguments],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env={**ENVIRONMENT, "SSH_ASKPASS_REQUIRE": "never"},
+            cwd=f"/proc/self/fd/{directory_fd}",
+            pass_fds=(directory_fd, *pass_fds),
+            start_new_session=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise ProfileError(
+            "ssh-keygen could not complete without user input."
+        ) from None
+    if result.returncode != 0:
+        raise ProfileError(
+            "ssh-keygen failed. The dedicated key must be valid and have no passphrase."
+        )
+    return result.stdout
+
+
+def public_key(data):
+    lines = data.splitlines()
+    fields = lines[0].split(None, 2) if len(lines) == 1 and b"\0" not in data else []
+    if len(fields) < 2 or fields[0] != b"ssh-ed25519":
+        raise ProfileError("The dedicated key must be a valid Ed25519 key.")
+    try:
+        blob = base64.b64decode(fields[1], validate=True)
+    except (ValueError, binascii.Error):
+        raise ProfileError(
+            "The dedicated public key has invalid base64 data."
+        ) from None
+    if (
+        len(blob) != 51
+        or blob[:19] != b"\0\0\0\x0bssh-ed25519\0\0\0\x20"
+        or base64.b64encode(blob) != fields[1]
+    ):
+        raise ProfileError("The dedicated public key is not a valid Ed25519 key.")
+    return b" ".join(fields[:2])
+
+
+def derive_public_key(directory_fd, private):
+    # Validate before mode repair, without temporary files in the caller's home.
+    fd = os.memfd_create(
+        "linux-agent-profile-key", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+    )
+    try:
+        os.fchmod(fd, 0o600)
+        write_all(fd, private)
+        fcntl.fcntl(
+            fd,
+            fcntl.F_ADD_SEALS,
+            fcntl.F_SEAL_WRITE
+            | fcntl.F_SEAL_GROW
+            | fcntl.F_SEAL_SHRINK
+            | fcntl.F_SEAL_SEAL,
+        )
+        return public_key(
+            run_keygen(
+                directory_fd,
+                ["-y", "-P", "", "-f", f"/proc/self/fd/{fd}"],
+                pass_fds=(fd,),
+            )
+        )
+    finally:
+        os.close(fd)
+
+
+def publish_file(source_fd, source, destination_fd, destination):
+    # Hard-link publication can leave two links after an abrupt stop.
+    try:
+        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError:
+        raise ProfileError("Atomic no-replace publication requires renameat2.") from None
+    renameat2.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    )
+    renameat2.restype = ctypes.c_int
+    if renameat2(
+        source_fd,
+        os.fsencode(source),
+        destination_fd,
+        os.fsencode(destination),
+        RENAME_NOREPLACE,
+    ) != 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number), destination)
+    try:
+        os.fsync(destination_fd)
+        os.fsync(source_fd)
+    except OSError as error:
+        raise ProfileError(
+            f"{destination} was published; final file checks are incomplete. "
+            f"{system_error(error)}"
+        ) from None
+
+
+def caller_key(identity, publish=False, expected=None):
+    public_step_started = False
+    try:
+        with (
+            user_home(identity, identity.home) as home_fd,
+            ssh_directory(home_fd, identity, create=publish) as ssh_fd,
+        ):
+            if ssh_fd is None:
+                return b""
+            private, private_metadata = read_user_file(
+                ssh_fd, KEY_NAME, identity, limit=65536
+            )
+            public, public_metadata = read_user_file(
+                ssh_fd, KEY_NAME + ".pub", identity, limit=65536
+            )
+            if private is None and public is not None:
+                raise ProfileError(
+                    "The dedicated public key exists without its private key."
+                )
+            if private is None and not publish:
+                return b""
+            with ExitStack() as stack:
+                if private is None:
+                    if expected:
+                        raise ProfileError(
+                            "The caller private key disappeared after preflight."
+                        )
+                    set_user_mode(ssh_fd, identity, 0o700)
+                    work_fd = stack.enter_context(ssh_workspace(ssh_fd, identity))
+                    run_keygen(
+                        work_fd,
+                        [
+                            "-q",
+                            "-t",
+                            "ed25519",
+                            "-N",
+                            "",
+                            "-C",
+                            KEY_COMMENT.decode(),
+                            "-f",
+                            "key",
+                        ],
+                    )
+                    key = public_key(run_keygen(work_fd, ["-y", "-P", "", "-f", "key"]))
+                else:
+                    key = derive_public_key(ssh_fd, private)
+                if public is not None and public_key(public) != key:
+                    raise ProfileError(
+                        "The dedicated public and private keys do not match."
+                    )
+                if publish and private is not None and expected != key:
+                    raise ProfileError("The caller key changed after preflight.")
+                check_user_binding(ssh_fd, KEY_NAME, private_metadata)
+                check_user_binding(ssh_fd, KEY_NAME + ".pub", public_metadata)
+                if not publish:
+                    return key
+                check_same_file(ssh_fd, path_metadata(".ssh", home_fd), ".ssh")
+                set_user_mode(ssh_fd, identity, 0o700)
+                if private is None:
+                    generated, metadata = read_user_file(
+                        work_fd, "key.pub", identity, 65536
+                    )
+                    if generated is None or public_key(generated) != key:
+                        raise ProfileError("Generated SSH key verification failed.")
+                    fix_user_file(work_fd, "key.pub", metadata, identity, 0o644)
+                    _, metadata = read_user_file(work_fd, "key", identity, 65536)
+                    fix_user_file(work_fd, "key", metadata, identity, 0o600)
+                    publish_file(work_fd, "key", ssh_fd, KEY_NAME)
+                else:
+                    fix_user_file(ssh_fd, KEY_NAME, private_metadata, identity, 0o600)
+                public_step_started = True
+                if public is None:
+                    if private is not None:
+                        work_fd = stack.enter_context(ssh_workspace(ssh_fd, identity))
+                        write_user_file(
+                            work_fd,
+                            "key.pub",
+                            key + b" " + KEY_COMMENT + b"\n",
+                            identity,
+                            0o644,
+                        )
+                    publish_file(work_fd, "key.pub", ssh_fd, KEY_NAME + ".pub")
+                else:
+                    fix_user_file(
+                        ssh_fd, KEY_NAME + ".pub", public_metadata, identity, 0o644
+                    )
+                return key
+    except (OSError, ProfileError) as error:
+        if not public_step_started:
+            raise
+        detail = system_error(error) if isinstance(error, OSError) else str(error)
+        raise ProfileError(
+            f"Caller private key is ready; public file step is incomplete. {detail}"
+        ) from error
+
+
+def authorized_key_fields(line):
+    line = line.split(b"\0", 1)[0].lstrip(b" \t")
+    if not line or line.startswith(b"#"):
+        return None
+    quoted = False
+    index = 0
+    while index < len(line) and (quoted or line[index] not in b" \t"):
+        # OpenSSH escapes only a double quote, even after another backslash.
+        if line[index : index + 2] == b'\\"':
+            index += 2
+            continue
+        if line[index] == ord('"'):
+            quoted = not quoted
+        index += 1
+    if quoted:
+        return None
+    first = line[:index]
+    rest = re.split(rb"[ \t]+", line[index:].lstrip(b" \t"), maxsplit=2)
+    if first == b"ssh-ed25519":
+        options, key_type, blob = b"", first, rest[0]
+    elif len(rest) >= 2 and rest[0] == b"ssh-ed25519":
+        options, key_type, blob = first, rest[0], rest[1]
+    else:
+        return None
+    return options, key_type, blob.translate(None, b"\r\n\v\f")
+
+
+def authorized_data(data, key):
+    if not key:
+        return data
+    wanted = key.split()
+    entry = KEY_OPTIONS + b" " + key + b" " + KEY_COMMENT
+    found = False
+    for line in re.findall(rb"[^\n]*\n|[^\n]+$", data):
+        fields = authorized_key_fields(line)
+        if fields is None or list(fields[1:]) != wanted:
+            continue
+        if fields[0] != KEY_OPTIONS:
+            raise ProfileError(
+                "The same key has conflicting authorized_keys options. "
+                "Correct that entry manually; setup will not remove restrictions."
+            )
+        found = True
+    if not found:
+        # Prepending keeps an existing last line without a newline byte unchanged.
+        return entry + b"\n" + data
+    return data
+
+
+def check_authorization(identity, ssh_fd, key):
+    data, _ = read_user_file(ssh_fd, "authorized_keys", identity)
+    authorized_data(data or b"", key)
+    return b""
+
+
+def preflight_authorization(identity, profile, key):
+    with opened_directory("/") as root_fd:
+        check_parent(root_fd, "/")
+        with opened_directory("home", root_fd) as home_fd:
+            metadata = check_home_path(home_fd, profile)
+            if metadata is None:
+                return
+            with opened_directory(profile, home_fd) as profile_fd:
+                check_same_file(profile_fd, metadata, profile)
+                with ssh_directory(profile_fd, identity) as ssh_fd:
+                    if ssh_fd is not None:
+                        authorization = path_metadata("authorized_keys", ssh_fd)
+                        if authorization is not None:
+                            check_user_file(authorization, "authorized_keys", identity)
+                        # A home repair must not hide unsafe authorization from preflight.
+                        run_as(
+                            identity,
+                            check_authorization,
+                            identity,
+                            ssh_fd,
+                            key,
+                            directory_fds=(ssh_fd,),
+                        )
+                        check_user_binding(ssh_fd, "authorized_keys", authorization)
+                check_user_binding(home_fd, profile, metadata)
+            check_same_file(home_fd, path_metadata("home", root_fd), "/home")
+
+
+def authorize_key(identity, profile, key, publish=False):
+    home = f"/home/{profile}"
+    with (
+        user_home(identity, home) as home_fd,
+        ssh_directory(home_fd, identity, create=publish) as ssh_fd,
+    ):
+        if ssh_fd is None:
+            return b""
+        data, metadata = read_user_file(ssh_fd, "authorized_keys", identity)
+        updated = authorized_data(data or b"", key)
+        if not publish:
+            return b""
+        if not key:
+            raise ProfileError("No caller public key is available for authorization.")
+        set_user_mode(ssh_fd, identity, 0o700)
+        if data == updated:
+            fix_user_file(ssh_fd, "authorized_keys", metadata, identity, 0o600)
+            return b""
+        with ssh_workspace(ssh_fd, identity) as work_fd:
+            write_user_file(work_fd, "authorized_keys", updated, identity, 0o600)
+            check_user_binding(ssh_fd, "authorized_keys", metadata)
+            check_same_file(ssh_fd, path_metadata(".ssh", home_fd), ".ssh")
+            if metadata is None:
+                publish_file(work_fd, "authorized_keys", ssh_fd, "authorized_keys")
+            else:
+                os.replace(
+                    "authorized_keys",
+                    "authorized_keys",
+                    src_dir_fd=work_fd,
+                    dst_dir_fd=ssh_fd,
+                )
+                try:
+                    os.fsync(ssh_fd)
+                except OSError as error:
+                    raise ProfileError(
+                        "authorized_keys was replaced; its disk sync is incomplete. "
+                        f"{system_error(error)}"
+                    ) from None
+        return b""
+
+
 def check_passwd_entries(entries, expected, profile):
     fields = (0, 2, 3, 5, 6)
     if (
@@ -684,7 +1369,7 @@ def verify_home(home_fd, profile, identity):
         raise ProfileError("Home ownership or permission verification failed.")
 
 
-def setup_profile(profiles_fd, profile, uid_range):
+def setup_account(profiles_fd, profile, uid_range):
     with opened_directory("/") as root_fd:
         check_parent(root_fd, "/")
     with opened_directory("/home") as home_fd:
@@ -731,6 +1416,66 @@ def setup_profile(profiles_fd, profile, uid_range):
         match_record(read_record(profiles_fd, profile), identity, profile)
         verify_account_settings(profile, identity)
         verify_home(home_fd, profile, identity)
+        return identity
+
+
+def preflight_profile(profiles_fd, profile, uid_range, caller):
+    home = f"/home/{profile}".encode("ascii")
+    if caller.home == home or caller.home.startswith(home + b"/"):
+        raise ProfileError("The profile home must not contain the caller home.")
+    with opened_directory("/") as root_fd:
+        check_parent(root_fd, "/")
+    with opened_directory("/home") as home_fd:
+        check_home_path(home_fd, profile)
+        record = read_record(profiles_fd, profile)
+        if record is None:
+            check_new_profile(profile, home_fd)
+            return None
+        identity = load_identity(profile, uid_range)
+        match_record(record, identity, profile)
+        if identity.uid == caller.uid:
+            raise ProfileError("The caller and profile must be different accounts.")
+        load_shadow_state(profile, identity)
+        return identity
+
+
+def setup_profile(profiles_fd, profile, uid_range, caller):
+    completed = []
+    step = "preflight"
+    try:
+        identity = preflight_profile(profiles_fd, profile, uid_range, caller)
+        key = run_as(caller, caller_key, caller)
+        if identity is not None:
+            preflight_authorization(identity, profile, key)
+        step = "profile account and home"
+        identity = setup_account(profiles_fd, profile, uid_range)
+        completed.append(step)
+        step = "authorization preflight"
+        run_as(identity, authorize_key, identity, profile, key)
+        step = "caller key files"
+        key = run_as(caller, caller_key, caller, True, key)
+        completed.append(step)
+        step = "profile SSH authorization"
+        run_as(identity, authorize_key, identity, profile, key, True)
+    except (ProfileError, OSError) as error:
+        detail = system_error(error) if isinstance(error, OSError) else str(error)
+        done = ", ".join(completed) or "none"
+        raise ProfileError(
+            f"{detail} Completed: {done}. Incomplete: {step}; later steps were not run. "
+            "Successful changes were retained for a safe retry."
+        ) from error
+
+
+def show_setup(profile, caller):
+    path = os.fsdecode(caller.home) + "/.ssh/" + KEY_NAME
+    command = shlex.join(
+        ["ssh", "-o", "IdentitiesOnly=yes", "-i", path, f"{profile}@localhost"]
+    )
+    print(
+        f"Caller: {caller.name!r}\nKey: {path!r}\nProfile: {profile}\n"
+        f"Run as the caller without sudo (login not tested):\n{command}",
+        flush=True,
+    )
 
 
 def own_profile(profiles_fd, profile, uid_range):
@@ -772,6 +1517,11 @@ def main(arguments):
     for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, interrupted)
     require_tools(command)
+    caller = None
+    if command == "setup":
+        caller = load_caller()
+        run_as(caller, check_caller_home, caller)
+        check_ssh_server()
     with prepared_state(command) as profiles_fd:
         if profiles_fd is None:
             return 0
@@ -780,9 +1530,11 @@ def main(arguments):
         else:
             uid_range = load_uid_range()
             if command == "setup":
-                setup_profile(profiles_fd, profile, uid_range)
+                setup_profile(profiles_fd, profile, uid_range, caller)
             else:
                 own_profile(profiles_fd, profile, uid_range)
+    if command == "setup":
+        show_setup(profile, caller)
     return 0
 
 
@@ -797,11 +1549,7 @@ def entrypoint():
         print(f"linux-agent-profile: {error}", file=sys.stderr)
         return 1
     except OSError as error:
-        path = f" ({error.filename!r})" if error.filename is not None else ""
-        print(
-            f"linux-agent-profile: System operation failed{path}: {error.strerror or 'I/O error'}.",
-            file=sys.stderr,
-        )
+        print(f"linux-agent-profile: {system_error(error)}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("linux-agent-profile: Operation interrupted.", file=sys.stderr)
