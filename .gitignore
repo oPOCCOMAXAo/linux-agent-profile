@@ -1,2 +1,5 @@
 .vscode/
 .opencode/
+.ruff_cache/
+
+bin/

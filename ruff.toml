@@ -1,0 +1,4 @@
+# Keep Ruff's built-in lint and format settings.
+[lint]
+
+[format]
