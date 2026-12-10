@@ -42,7 +42,7 @@ USAGE = """Usage: linux-agent-profile.py setup <profile>
        linux-agent-profile.py disown <profile>
        linux-agent-profile.py help
 
-setup   Create or repair a managed account, its home, and caller SSH access.
+setup   Create or repair a profile account, caller workspace, and SSH access.
 own     Register an existing regular local account without changing it.
 disown  Remove the record without changing the account or its files.
 
@@ -653,6 +653,26 @@ def user_home(identity, home):
 def check_caller_home(identity):
     with user_home(identity, identity.home):
         return b""
+
+
+def ensure_caller_workspace(identity):
+    with user_home(identity, identity.home) as home_fd:
+        metadata = path_metadata("workspace", home_fd)
+        if metadata is None:
+            try:
+                os.mkdir("workspace", 0o700, dir_fd=home_fd)
+            except FileExistsError:
+                pass
+            else:
+                os.fsync(home_fd)
+            metadata = path_metadata("workspace", home_fd)
+        if metadata is None:
+            raise ProfileError("The caller workspace disappeared.")
+        with opened_directory("workspace", home_fd) as fd:
+            check_same_file(fd, metadata, "workspace")
+            if os.fstat(fd).st_uid != identity.uid:
+                raise ProfileError(f"workspace must be owned by {identity.name}.")
+    return b""
 
 
 def check_user_file(metadata, name, identity):
@@ -1457,6 +1477,10 @@ def setup_profile(profiles_fd, profile, uid_range, caller):
         completed.append(step)
         step = "profile SSH authorization"
         run_as(identity, authorize_key, identity, profile, key, True)
+        completed.append(step)
+        step = "caller workspace"
+        run_as(caller, ensure_caller_workspace, caller)
+        completed.append(step)
     except (ProfileError, OSError) as error:
         detail = system_error(error) if isinstance(error, OSError) else str(error)
         done = ", ".join(completed) or "none"

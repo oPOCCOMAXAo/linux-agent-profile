@@ -180,8 +180,24 @@ equal "$(stat -c '%u:%g:%a' "$caller_home")" "$caller_uid:$caller_gid:751" \
 
 new_caller lap_second_caller
 second_key=/home/lap_second_caller/.ssh/$caller_key_name
+second_workspace=/home/lap_second_caller/workspace
+[ ! -e "$second_workspace" ] && [ ! -L "$second_workspace" ] ||
+    fail 'The second caller workspace already exists.'
+snapshot "$scratch/root-workspace-before" /root/workspace
+snapshot "$scratch/profile-workspace-before" /home/work/workspace
 record_stamp "$caller_key" >"$scratch/private-before"
 expect 0 'second invoking user' setup_as lap_second_caller "$python_program" setup work
+[ -d "$second_workspace" ] && [ ! -L "$second_workspace" ] ||
+    fail 'Setup did not create the second caller workspace.'
+equal "$(stat -c '%u:%g:%a' "$second_workspace")" \
+    "$(id -u lap_second_caller):$(id -g lap_second_caller):700" \
+    'The second caller workspace has wrong ownership or mode.'
+snapshot "$scratch/root-workspace-after" /root/workspace
+unchanged "$scratch/root-workspace-before" "$scratch/root-workspace-after" \
+    'Sudo setup created the workspace in root home.'
+snapshot "$scratch/profile-workspace-after" /home/work/workspace
+unchanged "$scratch/profile-workspace-before" "$scratch/profile-workspace-after" \
+    'Setup created the workspace in the profile home.'
 key_ok lap_second_caller
 authorization_ok work "$caller_key.pub"
 authorization_ok work "$second_key.pub"
@@ -234,6 +250,10 @@ record_stamp "$caller_key" >"$scratch/private-before"
 expect 0 'direct root setup' env -u SUDO_USER -u SUDO_UID -u SUDO_GID \
     "$python_program" setup lap_root_ssh
 key_ok root
+[ -d /root/workspace ] && [ ! -L /root/workspace ] ||
+    fail 'Direct root setup did not create the root workspace.'
+equal "$(stat -c '%u:%g:%a' /root/workspace)" "0:0:700" \
+    'Direct root workspace has wrong ownership or mode.'
 authorization_ok lap_root_ssh "/root/.ssh/$caller_key_name.pub"
 personal_stamp >"$scratch/personal-after"
 unchanged "$scratch/personal-before" "$scratch/personal-after" 'Root setup changed personal keys.'

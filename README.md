@@ -20,6 +20,8 @@ sudo ./scripts/linux-agent-profile.py own pet
 
 Repeated setup keeps account IDs and existing profile files, and repairs profile settings. It also manages the SSH key files described below. `own` registers an existing regular local account by creating a tracking record. It does not run setup or change account settings or home files. `disown` removes only the tracking record. It does not delete the account, its data, or SSH keys, and it does not revoke SSH access. After disown, run `own` before setup.
 
+Setup also creates `~/workspace` in the caller's home if it is absent.
+
 ## Part 2: Local SSH login
 
 Part 2 uses an existing SSH server. The server must already run and listen on `127.0.0.1:22`. Setup does not install packages, start or reconfigure the server, or change its policy. A connection to port 22 proves reachability only; it does not prove profile login works.
