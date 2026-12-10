@@ -282,7 +282,9 @@ class GuestCase(unittest.TestCase):
 
 class CallerIdentity(GuestCase):
     def test_matching_local_caller_reaches_state_boundary(self):
-        self.assertFalse(STATE.exists(), "Run the identity phase before state creation.")
+        self.assertFalse(
+            STATE.exists(), "Run the identity phase before state creation."
+        )
         reached_state = []
 
         def forbidden_state(command):
@@ -296,7 +298,9 @@ class CallerIdentity(GuestCase):
         self.assertEqual(reached_state, ["setup"])
 
     def test_local_caller_required_before_state(self):
-        self.assertFalse(STATE.exists(), "Run the identity phase before state creation.")
+        self.assertFalse(
+            STATE.exists(), "Run the identity phase before state creation."
+        )
         original = SCOPE["read_local_file"]
         system_entries = SCOPE["system_entries"]
         passwd = original("passwd")
@@ -374,7 +378,9 @@ class CallerIdentity(GuestCase):
                 ):
                     accepted = self.invoke("lap_sr_bad_caller")
                 self.unchanged(before)
-                self.assertFalse(accepted, "Invalid local caller identity was accepted.")
+                self.assertFalse(
+                    accepted, "Invalid local caller identity was accepted."
+                )
                 self.assertFalse(
                     reached_state,
                     "Caller validation reached state initialization.",
@@ -392,7 +398,7 @@ class SecurityRegressions(GuestCase):
         options = []
         for count in (1, 2, 3, 4):
             # Single shell quotes keep the command from changing the parsed value.
-            option = b"command=\"printf '%s' 'quote:" + b"\\" * count + b"\" value'\""
+            option = b"command=\"printf '%s' 'quote:" + b"\\" * count + b'" value\'"'
             options.append(option)
             with self.subTest(openssh_backslashes=count):
                 authorization.write_bytes(option + b" " + key + b" forced-command\n")
@@ -472,7 +478,9 @@ class SecurityRegressions(GuestCase):
                     0,
                 )
                 self.assertEqual(
-                    self.command("/usr/bin/chage", "-d", "0", "-M", "1", profile).returncode,
+                    self.command(
+                        "/usr/bin/chage", "-d", "0", "-M", "1", profile
+                    ).returncode,
                     0,
                 )
                 os.chown(home, uid, gid)
@@ -501,7 +509,9 @@ class SecurityRegressions(GuestCase):
 
         with patch.dict(SCOPE, publish_file=abrupt_publication):
             completed = self.invoke(profile, caller)
-        self.assertTrue(killed.exists(), "Completed private publication was not reached.")
+        self.assertTrue(
+            killed.exists(), "Completed private publication was not reached."
+        )
         self.assertFalse(completed, "The killed worker reported success.")
         self.assertEqual(
             killed.read_text(), "1", "The published private key has extra links."
@@ -613,7 +623,9 @@ class SecurityRegressions(GuestCase):
         self.assertFalse(completed, "Publication did not reject the late public file.")
         inode, expected_digest = marker.read_text().splitlines()
         self.assertEqual(public.stat().st_ino, int(inode))
-        self.assertEqual(digest(public), expected_digest, "The late public file changed.")
+        self.assertEqual(
+            digest(public), expected_digest, "The late public file changed."
+        )
         before = file_stamp(private), file_stamp(public)
         self.assertEqual(self.program(profile, caller).returncode, 0)
         self.assertEqual(before, (file_stamp(private), file_stamp(public)))
@@ -736,7 +748,9 @@ class SecurityRegressions(GuestCase):
                     os.seteuid(0)
                 except PermissionError:
                     return b"closed"
-                raise SCOPE["ProfileError"]("The Python worker restored root privileges.")
+                raise SCOPE["ProfileError"](
+                    "The Python worker restored root privileges."
+                )
 
             self.assertEqual(SCOPE["run_as"](identity, inspect_worker), b"closed")
             self.assertEqual(os.fstat(file_fd).st_ino, protected.stat().st_ino)

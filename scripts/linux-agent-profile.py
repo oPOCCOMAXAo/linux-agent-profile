@@ -576,7 +576,9 @@ def run_as(identity, operation, *arguments, directory_fds=()):
             or metadata.st_uid != identity.uid
             or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
         ):
-            raise ProfileError("The SSH worker requires a user-owned read-only directory.")
+            raise ProfileError(
+                "The SSH worker requires a user-owned read-only directory."
+            )
     read_fd, write_fd = os.pipe()
     try:
         pid = os.fork()
@@ -883,7 +885,9 @@ def publish_file(source_fd, source, destination_fd, destination):
     try:
         renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
     except AttributeError:
-        raise ProfileError("Atomic no-replace publication requires renameat2.") from None
+        raise ProfileError(
+            "Atomic no-replace publication requires renameat2."
+        ) from None
     renameat2.argtypes = (
         ctypes.c_int,
         ctypes.c_char_p,
@@ -892,13 +896,16 @@ def publish_file(source_fd, source, destination_fd, destination):
         ctypes.c_uint,
     )
     renameat2.restype = ctypes.c_int
-    if renameat2(
-        source_fd,
-        os.fsencode(source),
-        destination_fd,
-        os.fsencode(destination),
-        RENAME_NOREPLACE,
-    ) != 0:
+    if (
+        renameat2(
+            source_fd,
+            os.fsencode(source),
+            destination_fd,
+            os.fsencode(destination),
+            RENAME_NOREPLACE,
+        )
+        != 0
+    ):
         number = ctypes.get_errno()
         raise OSError(number, os.strerror(number), destination)
     try:
