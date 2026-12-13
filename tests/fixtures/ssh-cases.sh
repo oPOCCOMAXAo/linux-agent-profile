@@ -6,6 +6,11 @@ key_ok "$caller"
 for ssh_profile in work pet; do
     authorization_ok "$ssh_profile" "$caller_key.pub"
     login_ok "$caller" "$ssh_profile" "$caller_key"
+    expect 0 'SSH with the configured identity' runuser -u "$caller" -- \
+        ssh -o BatchMode=yes -o StrictHostKeyChecking=yes \
+        -o "UserKnownHostsFile=$ssh_public/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+        -o ConnectTimeout=3 "$ssh_profile@127.0.0.1" id -u
+    equal "$(cat "$scratch/out")" "$(id -u "$ssh_profile")" 'Wrong configured SSH identity.'
     expect fail 'profile cannot read the caller private key' \
         runuser -u "$ssh_profile" -- cat "$caller_key"
     case " $(id -Gn "$ssh_profile") " in
@@ -25,15 +30,19 @@ unchanged "$scratch/caller-account-before" "$scratch/caller-account-after" \
 equal "$(stat -c '%u:%g:%a' "$caller_home")" "$caller_uid:$caller_gid:751" \
     'Setup changed caller home permissions.'
 [ ! -e "/root/.ssh/$caller_key_name" ] || fail 'Sudo setup selected the root key.'
+[ ! -e /root/.ssh/linux-agent-profile.conf ] || fail 'Sudo setup wrote root SSH rules.'
 personal_stamp >"$scratch/personal-after"
 unchanged "$scratch/personal-before" "$scratch/personal-after" \
     'Setup changed unrelated caller SSH files.'
+record_stamp "$caller_config" >"$scratch/shared-config"
+unchanged "$scratch/installed-config" "$scratch/shared-config" \
+    'Later profiles changed the SSH hook or personal settings.'
 snapshot "$scratch/ssh-before" /home "$state"
 expect 0 'stable SSH setup work' "$python_program" setup work
 expect 0 'stable SSH setup pet' "$python_program" setup pet
 snapshot "$scratch/ssh-after" /home "$state"
 unchanged "$scratch/ssh-before" "$scratch/ssh-after" \
-    'Repeat setup replaced key or authorization data.'
+    'Repeat setup changed SSH files or account data.'
 record_stamp "$caller_key" >"$scratch/private-before"
 record_stamp /home/work/.ssh/authorized_keys >"$scratch/auth-before"
 rm "$caller_key.pub"
@@ -99,12 +108,33 @@ expect 0 'disown leaves the SSH grant' "$python_program" disown work
 snapshot "$scratch/tracking-after" /home /root
 unchanged "$scratch/tracking-before" "$scratch/tracking-after" \
     'Tracking without SSH prerequisites changed accounts or SSH data.'
+sed '/^# profile work /,/^    IdentityAgent \/dev\/null$/d' "$caller_rules" \
+    >"$scratch/without-work"
+if cmp -s "$scratch/without-work" "$caller_rules"; then
+    fail 'Disown removed the work rule.'
+fi
+snapshot "$scratch/offline-before" /home/work /root "$state" "$caller_config" \
+    "$caller_key" "$caller_key.pub" "$caller_home/workspace" "$caller_home/.local"
+expect 0 'offline SSH removal after disown' remove_client "$caller" work
+unchanged "$scratch/without-work" "$caller_rules" 'SSH removal changed other rules.'
+snapshot "$scratch/offline-after" /home/work /root "$state" "$caller_config" \
+    "$caller_key" "$caller_key.pub" "$caller_home/workspace" "$caller_home/.local"
+unchanged "$scratch/offline-before" "$scratch/offline-after" 'SSH removal changed other data.'
+snapshot "$scratch/offline-repeat-before" /home /root "$state"
+expect 0 'repeat offline SSH removal' remove_client "$caller" work
+snapshot "$scratch/offline-repeat-after" /home /root "$state"
+unchanged "$scratch/offline-repeat-before" "$scratch/offline-repeat-after" \
+    'Repeat SSH removal changed data.'
 for dependency in /usr/bin/ssh /usr/bin/ssh-keygen /usr/bin/ssh-keyscan /usr/sbin/sshd; do
     mv "$dependency.lap-test-disabled" "$dependency"
 done
 ssh_server_start
 login_ok "$caller" work "$caller_key"
 expect 0 'restore work tracking after SSH check' "$python_program" own work
+unchanged "$scratch/without-work" "$caller_rules" 'Own restored an SSH rule.'
+expect 0 'restore work client rule' "$python_program" setup work
+grep -Fxq "# profile work $(id -u work) $(id -g work)" "$caller_rules" ||
+    fail 'Setup did not restore the work rule.'
 ok 'caller identity validation, preflight failures, tracking without SSH, and no revocation'
 
 cp -p "$caller_key" "$scratch/good-private"
@@ -132,6 +162,7 @@ key_ok "$caller"
 ok 'malformed, encrypted, mismatched, public-only, and invalid public key rejection'
 
 for unsafe_path in "$caller_home" "$caller_home/.ssh" "$caller_key" "$caller_key.pub" \
+    "$caller_config" "$caller_rules" \
     /home/work/.ssh /home/work/.ssh/authorized_keys; do
     unsafe_kinds='symlink dangling file fifo'
     if [ -f "$unsafe_path" ]; then
@@ -154,6 +185,11 @@ for unsafe_path in "$caller_home" "$caller_home/.ssh" "$caller_key" "$caller_key
         reject_ssh_unchanged "unsafe SSH path: $unsafe_path ($unsafe_kind)" \
             timeout 10s "$python_program" setup work
         [ "$result" != 124 ] || fail 'Unsafe SSH object blocked the command.'
+        if [ "$unsafe_path" = "$caller_config" ] || [ "$unsafe_path" = "$caller_rules" ]; then
+            reject_ssh_unchanged "unsafe SSH removal: $unsafe_path ($unsafe_kind)" \
+                remove_client "$caller" work
+            equal "$result" 1 'Unsafe SSH removal blocked or returned the wrong status.'
+        fi
         snapshot "$scratch/unsafe-target-after" "$scratch/ssh-saved-object"
         unchanged "$scratch/unsafe-target-before" "$scratch/unsafe-target-after" \
             'An unsafe SSH path changed its target.'
@@ -169,6 +205,36 @@ for unsafe_path in "$caller_home" "$caller_home/.ssh" "$caller_key" "$caller_key
 done
 ok 'unsafe caller and profile SSH paths, FIFOs, and hard links'
 
+cp "$caller_config" "$scratch/valid-config"
+printf '\nHost 127.0.0.1\n    IdentityFile ~/.ssh/lap-private-setting\n' >>"$caller_config"
+record_stamp "$caller_rules" >"$scratch/rules-before"
+record_stamp "$caller_config" >"$scratch/config-before"
+expect 1 'plain setup with conflicting client policy' "$python_program" setup lap_client_retry
+grep -Fq 'Incomplete: SSH config validation.' "$scratch/err" ||
+    fail 'Setup did not report the client policy failure.'
+if grep -Fq 'lap-private-setting' "$scratch/out" "$scratch/err"; then
+    fail 'Setup printed a personal SSH setting.'
+fi
+new_account_ok lap_client_retry
+authorization_ok lap_client_retry "$caller_key.pub"
+record_stamp "$caller_rules" >"$scratch/rules-after"
+record_stamp "$caller_config" >"$scratch/config-after"
+unchanged "$scratch/rules-before" "$scratch/rules-after" 'Failed setup changed SSH rules.'
+unchanged "$scratch/config-before" "$scratch/config-after" 'Failed setup changed SSH config.'
+cat "$scratch/valid-config" >"$caller_config"
+record_stamp /home/lap_client_retry/.ssh/authorized_keys >"$scratch/grant-before"
+expect 0 'retry after client policy repair' "$python_program" setup lap_client_retry
+record_stamp /home/lap_client_retry/.ssh/authorized_keys >"$scratch/grant-after"
+unchanged "$scratch/grant-before" "$scratch/grant-after" 'Client retry replaced the grant.'
+grep -Fxq "# profile lap_client_retry $(id -u lap_client_retry) $(id -g lap_client_retry)" \
+    "$caller_rules" || fail 'Retry did not install the SSH rule.'
+cp "$caller_rules" "$scratch/valid-rules"
+printf '# Foreign data.\n' >>"$caller_rules"
+reject_ssh_unchanged 'setup with edited rules' "$python_program" setup work
+reject_ssh_unchanged 'removal with edited rules' remove_client "$caller" work
+cat "$scratch/valid-rules" >"$caller_rules"
+ok 'SSH client policy failure, retained grant, retry, and edited rules'
+
 chmod 0755 "$caller_home/.ssh" /home/work/.ssh
 chmod 0644 "$caller_key" /home/work/.ssh/authorized_keys
 chmod 0600 "$caller_key.pub"
@@ -179,6 +245,12 @@ equal "$(stat -c '%u:%g:%a' "$caller_home")" "$caller_uid:$caller_gid:751" \
     'SSH mode repair changed the caller home.'
 
 new_caller lap_second_caller
+second_places=/home/lap_second_caller/.local/share/user-places.xbel
+install -d -m 0700 -o lap_second_caller -g lap_second_caller \
+    /home/lap_second_caller/.local /home/lap_second_caller/.local/share
+printf 'Invalid Places data.\n' >"$second_places"
+chmod 0000 "$second_places"
+snapshot "$scratch/places-before" /home/lap_second_caller/.local
 second_key=/home/lap_second_caller/.ssh/$caller_key_name
 second_workspace=/home/lap_second_caller/workspace
 [ ! -e "$second_workspace" ] && [ ! -L "$second_workspace" ] ||
@@ -186,7 +258,11 @@ second_workspace=/home/lap_second_caller/workspace
 snapshot "$scratch/root-workspace-before" /root/workspace
 snapshot "$scratch/profile-workspace-before" /home/work/workspace
 record_stamp "$caller_key" >"$scratch/private-before"
-expect 0 'second invoking user' setup_as lap_second_caller "$python_program" setup work
+expect 0 'plain setup with inaccessible Places' setup_as lap_second_caller \
+    env XDG_DATA_HOME=/nonexistent "$python_program" setup work
+client_config_ok lap_second_caller work
+snapshot "$scratch/places-after" /home/lap_second_caller/.local
+unchanged "$scratch/places-before" "$scratch/places-after" 'Plain setup changed Places.'
 [ -d "$second_workspace" ] && [ ! -L "$second_workspace" ] ||
     fail 'Setup did not create the second caller workspace.'
 equal "$(stat -c '%u:%g:%a' "$second_workspace")" \
@@ -246,10 +322,13 @@ authorization_ok work "$caller_key.pub"
 authorization_ok work "$second_key.pub"
 ok 'SSH modes, multiple callers, byte-preserved authorization, key identity, and restrictions'
 
-record_stamp "$caller_key" >"$scratch/private-before"
+for client_path in "$caller_config" "$caller_rules" "$caller_key" "$caller_key.pub"; do
+    record_stamp "$client_path"
+done >"$scratch/sudo-client-before"
 expect 0 'direct root setup' env -u SUDO_USER -u SUDO_UID -u SUDO_GID \
     "$python_program" setup lap_root_ssh
 key_ok root
+client_config_ok root lap_root_ssh
 [ -d /root/workspace ] && [ ! -L /root/workspace ] ||
     fail 'Direct root setup did not create the root workspace.'
 equal "$(stat -c '%u:%g:%a' /root/workspace)" "0:0:700" \
@@ -257,16 +336,28 @@ equal "$(stat -c '%u:%g:%a' /root/workspace)" "0:0:700" \
 authorization_ok lap_root_ssh "/root/.ssh/$caller_key_name.pub"
 personal_stamp >"$scratch/personal-after"
 unchanged "$scratch/personal-before" "$scratch/personal-after" 'Root setup changed personal keys.'
-record_stamp "$caller_key" >"$scratch/private-after"
-unchanged "$scratch/private-before" "$scratch/private-after" 'Direct root setup changed the caller key.'
+for client_path in "$caller_config" "$caller_rules" "$caller_key" "$caller_key.pub"; do
+    record_stamp "$client_path"
+done >"$scratch/sudo-client-after"
+unchanged "$scratch/sudo-client-before" "$scratch/sudo-client-after" \
+    'Direct root setup changed another caller SSH file.'
 snapshot "$scratch/root-repeat-before" /home /root "$state"
 expect 0 'stable direct root setup' env -u SUDO_USER -u SUDO_UID -u SUDO_GID \
     "$python_program" setup lap_root_ssh
 snapshot "$scratch/root-repeat-after" /home /root "$state"
 unchanged "$scratch/root-repeat-before" "$scratch/root-repeat-after" 'Direct root repeat changed data.'
-record_stamp "$caller_key" >"$scratch/private-after"
-unchanged "$scratch/private-before" "$scratch/private-after" 'Direct root setup changed the caller key.'
-ok 'direct root caller selection and stable root key'
+snapshot "$scratch/root-remove-before" /home "$state" /root/workspace \
+    "/root/.ssh/$caller_key_name" "/root/.ssh/$caller_key_name.pub"
+expect 0 'direct root SSH removal' env -u SUDO_USER -u SUDO_UID -u SUDO_GID \
+    "$python_program" ssh remove lap_root_ssh
+for root_file in /root/.ssh/config /root/.ssh/linux-agent-profile.conf; do
+    [ ! -e "$root_file" ] && [ ! -L "$root_file" ] || fail 'Root client file remains.'
+done
+snapshot "$scratch/root-remove-after" /home "$state" /root/workspace \
+    "/root/.ssh/$caller_key_name" "/root/.ssh/$caller_key_name.pub"
+unchanged "$scratch/root-remove-before" "$scratch/root-remove-after" \
+    'Root SSH removal changed other data.'
+ok 'direct root caller selection, stable setup, and SSH removal'
 
 new_caller lap_parallel_caller
 parallel_key=/home/lap_parallel_caller/.ssh/$caller_key_name
@@ -285,12 +376,13 @@ done
 children=
 no_password_output "$scratch"/ssh-race-*.out "$scratch"/ssh-race-*.err
 key_ok lap_parallel_caller
+client_config_ok lap_parallel_caller lap_ssh_race_a lap_ssh_race_b
 for parallel_profile in lap_ssh_race_a lap_ssh_race_b; do
     authorization_ok "$parallel_profile" "$parallel_key.pub"
     login_ok lap_parallel_caller "$parallel_profile" "$parallel_key"
 done
 equal "$(find /home/lap_parallel_caller/.ssh -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" \
-    2 'Concurrent key setup left incomplete key data.'
+    4 'Concurrent SSH setup left unexpected files.'
 ok 'concurrent shared-key creation across two profiles'
 
 for ssh_fault in stage private authorization; do
@@ -331,6 +423,7 @@ for ssh_fault in stage private authorization; do
     expect 0 "repeat SSH setup after $ssh_fault failure" \
         setup_as "$fault_caller" "$python_program" setup "$fault_profile"
     key_ok "$fault_caller"
+    client_config_ok "$fault_caller" "$fault_profile"
     authorization_ok "$fault_profile" "$fault_key.pub"
     if [ "$ssh_fault" != stage ]; then
         record_stamp "$fault_key" >"$scratch/fault-private-after"
@@ -345,7 +438,7 @@ for ssh_fault in stage private authorization; do
     fi
     login_ok "$fault_caller" "$fault_profile" "$fault_key"
     equal "$(find "/home/$fault_caller/.ssh" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" \
-        2 'SSH recovery left staged key files.'
+        4 'SSH recovery left unexpected files.'
 done
 ok 'staged generation, private/public publication, and authorization failure recovery'
 
@@ -392,6 +485,7 @@ unchanged "$scratch/fault-public-workspace-private-before" \
 expect 0 'repeat SSH setup after public-workspace failure' \
     setup_as "$fault_caller" "$python_program" setup "$fault_profile"
 key_ok "$fault_caller"
+client_config_ok "$fault_caller" "$fault_profile"
 authorization_ok "$fault_profile" "$fault_key.pub"
 record_stamp "$fault_key" >"$scratch/fault-public-workspace-private-after-retry"
 unchanged "$scratch/fault-public-workspace-private-before" \
@@ -399,7 +493,7 @@ unchanged "$scratch/fault-public-workspace-private-before" \
     'The public-workspace retry replaced the private key.'
 login_ok "$fault_caller" "$fault_profile" "$fault_key"
 equal "$(find "/home/$fault_caller/.ssh" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" \
-    2 'Public-workspace recovery left incomplete key files.'
+    4 'Public-workspace recovery left unexpected files.'
 ok 'public-workspace failure status and safe key recovery'
 tar --sort=name -cf "$scratch/server-settings-after.tar" /etc/ssh /etc/pam.d/sshd 2>/dev/null
 unchanged "$scratch/server-settings-before.tar" "$scratch/server-settings-after.tar" \

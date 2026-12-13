@@ -276,16 +276,26 @@ ssh_fixture_start
 /usr/bin/python3 -I -B "$tests/fixtures/ssh-security-regressions.py" "$python_program" identity
 uid_min=$(awk '$1 == "UID_MIN" {print $2; exit}' /etc/login.defs)
 [ -n "$uid_min" ] || fail 'UID_MIN is absent.'
-snapshot "$scratch/interface-before" /home "$state"
+snapshot "$scratch/interface-before" /home /root "$state"
 for help in help -h --help; do
     expect 0 'root help' "$python_program" "$help"
     [ -s "$scratch/out" ] || fail 'Help is empty.'
     expect 0 'non-root help' runuser -u nobody -- "$python_program" "$help"
+    grep -Fq 'ssh remove <profile>' "$scratch/out" || fail 'SSH removal help is absent.'
     expect 0 'non-root Python help' runuser -u nobody -- \
         /usr/bin/python3 -I -B "$python_program" "$help"
 done
 expect 2 'missing command' "$python_program"
 expect 2 'unknown command' "$python_program" unknown
+expect 2 'missing SSH action' "$python_program" ssh
+expect 2 'unknown SSH action' "$python_program" ssh add work
+expect 2 'missing SSH profile' "$python_program" ssh remove
+expect 2 'extra SSH argument' "$python_program" ssh remove work extra
+expect 2 'unsupported SSH option' "$python_program" setup --ssh work
+expect 1 'SSH removal under sudo' "$python_program" ssh remove work
+for invalid in '' root ../work 'bad name' --dolphin; do
+    expect 2 'invalid SSH profile' remove_client "$caller" "$invalid"
+done
 for help in help -h --help; do
     expect 2 'extra help argument' "$python_program" "$help" extra
 done
@@ -298,7 +308,7 @@ for command in setup own disown; do
     done
     expect fail 'non-root command' runuser -u nobody -- "$python_program" "$command" work
 done
-snapshot "$scratch/interface-after" /home "$state"
+snapshot "$scratch/interface-after" /home /root "$state"
 unchanged "$scratch/interface-before" "$scratch/interface-after" 'Interface errors changed data.'
 ok 'syntax, ShellCheck, interface, name errors, and root checks'
 
@@ -308,6 +318,8 @@ reject_ssh_unchanged 'invalid caller before state initialization' \
     env SUDO_UID=0 "$python_program" setup lap_bad_initial_caller
 [ ! -e "$state" ] && [ ! -L "$state" ] || fail 'Invalid caller created state.'
 [ ! -e "$caller_key" ] || fail 'Invalid caller generated a private key.'
+[ ! -e /usr/bin/dolphin ] && [ ! -e /usr/lib/qt6/plugins/kf6/kio/sftp.so ] ||
+    fail 'Plain setup requires a test guest without Dolphin or the SFTP worker.'
 wrap_command ssh-keygen ssh-keygen-caller.sh
 before_record
 for index in 1 2 3; do
@@ -333,6 +345,10 @@ expect 0 'first pet setup through Python' /usr/bin/python3 -I -B "$python_progra
 new_record
 pet_record=$record
 restore_command
+client_config_ok "$caller" pet work
+record_stamp "$caller_config" >"$scratch/installed-config"
+plain_places=$caller_home/.local/share/user-places.xbel
+[ ! -e "$plain_places" ] && [ ! -L "$plain_places" ] || fail 'Plain setup created Places.'
 [ -s "$ssh_public/keygen-audit" ] || fail 'Caller key operations were not checked.'
 new_account_ok work
 new_account_ok pet
@@ -533,6 +549,7 @@ new_record
 stale_record=$record
 userdel lap_stale
 disown_regular_record lap_stale "$stale_record"
+expect 0 'remove client rule without account or record' remove_client "$caller" lap_stale
 before_record
 expect 0 'identity fixture' "$python_program" setup lap_identity
 new_record
@@ -553,6 +570,11 @@ for changed_identity in uid gid; do
     expect 0 'explicit own new identity' "$python_program" own lap_identity
     new_record
     identity_record=$record
+    snapshot "$scratch/binding-before" "$caller_home/.ssh"
+    expect 1 'refuse stale SSH identity after own' "$python_program" setup lap_identity
+    snapshot "$scratch/binding-after" "$caller_home/.ssh"
+    unchanged "$scratch/binding-before" "$scratch/binding-after" 'Setup replaced a stale SSH rule.'
+    expect 0 'remove stale SSH identity' remove_client "$caller" lap_identity
     expect 0 'setup new identity' "$python_program" setup lap_identity
     account_ok lap_identity
 done
@@ -856,4 +878,7 @@ ok 'failures before and after a trusted record, and explicit recovery'
 /usr/bin/python3 -I -B "$tests/fixtures/ssh-acceptance-extra.py" \
     "$python_program" "$tests" "$scratch" "$caller" "$caller_key" "$ssh_public/known_hosts"
 /usr/bin/python3 -I -B "$tests/fixtures/ssh-security-regressions.py" "$python_program" cases
+# check.sh checks this fixture separately to limit guest memory use.
+# shellcheck source=/dev/null
+. "$tests/fixtures/dolphin-cases.sh"
 printf 'All disposable Ubuntu 26.04 tests passed.\n'

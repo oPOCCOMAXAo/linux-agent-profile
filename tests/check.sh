@@ -12,5 +12,7 @@ fi
 cd "$root"
 find tests -type f -name '*.sh' -exec sh -c \
     'for file do sh -n "$file" || exit; done' sh {} +
-find tests -type f -name '*.sh' -exec shellcheck -s sh {} +
+# Limit peak memory in the guest.
+find tests -type f -name '*.sh' -exec sh -c \
+    'for file do shellcheck -x -s sh "$file" || exit; done' sh {} +
 find scripts tests -type f -name '*.py' -exec python3 -I -B tests/compile.py {} +
