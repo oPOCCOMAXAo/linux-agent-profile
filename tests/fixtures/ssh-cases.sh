@@ -2,7 +2,30 @@
 # The guest harness supplies the test functions and variables.
 # shellcheck disable=SC2154
 
+ssh_profile_dirs_ok() {
+    ssh_dir_ids=$(id -u "$1"):$(id -g "$1")
+    for ssh_dir in "/home/$1/workspace" "/home/$1/.config" "/home/$1/.config/opencode"; do
+        [ -d "$ssh_dir" ] && [ ! -L "$ssh_dir" ] ||
+            fail "Missing or unsafe profile directory: $ssh_dir"
+        equal "$(stat -c '%u:%g' "$ssh_dir")" "$ssh_dir_ids" \
+            "Wrong profile directory ownership: $ssh_dir"
+        if [ "${2:-new}" = new ]; then
+            equal "$(stat -c '%a' "$ssh_dir")" 700 "Wrong new directory mode: $ssh_dir"
+        fi
+    done
+}
+
+ssh_caller_dirs_absent() {
+    for ssh_dir in "$1/workspace" "$1/.config/opencode"; do
+        [ ! -e "$ssh_dir" ] && [ ! -L "$ssh_dir" ] ||
+            fail "Unexpected path in the caller home: $ssh_dir"
+    done
+}
+
 key_ok "$caller"
+ssh_caller_dirs_absent "$caller_home"
+ssh_profile_dirs_ok work existing
+ssh_profile_dirs_ok pet
 for ssh_profile in work pet; do
     authorization_ok "$ssh_profile" "$caller_key.pub"
     login_ok "$caller" "$ssh_profile" "$caller_key"
@@ -85,6 +108,57 @@ new_caller lap_unused_caller
 reject_ssh_unchanged 'profile conflict must not generate a caller key' \
     setup_as lap_unused_caller "$python_program" setup lap_split
 [ ! -e /home/lap_unused_caller/.ssh ] || fail 'Rejected setup created caller SSH data.'
+
+dir_home=/home/lap_output
+dir_caller=/home/lap_unused_caller
+ssh_caller_dirs_absent "$dir_caller"
+printf 'Keep this caller file.\n' >"$dir_caller/workspace"
+chown lap_unused_caller:lap_unused_caller "$dir_caller/workspace"
+record_stamp "$dir_caller/workspace" >"$scratch/caller-file-before"
+install -d -m 0700 -o lap_output -g lap_output "$dir_home/target"
+printf 'Keep this target.\n' >"$dir_home/target/keep"
+for dir_component in workspace .config .config/opencode; do
+    dir_path=$dir_home/$dir_component
+    mv "$dir_path" "$dir_home/saved"
+    for dir_fault in file symlink fifo wrong-owner; do
+        case $dir_fault in
+            file) printf 'Keep this file.\n' >"$dir_path" ;;
+            symlink) ln -s "$dir_home/target" "$dir_path" ;;
+            fifo) mkfifo "$dir_path" ;;
+            wrong-owner) mkdir -m 0755 "$dir_path" ;;
+        esac
+        snapshot "$scratch/dir-before" "$dir_path" "$dir_home/target" \
+            "$dir_home/.ssh" "$dir_caller"
+        expect 1 "unsafe profile directory: $dir_path ($dir_fault)" \
+            setup_as lap_unused_caller timeout 10s "$python_program" setup lap_output
+        grep -Fq "$dir_path" "$scratch/err" || fail "Missing error path: $dir_path"
+        grep -Fq 'Completed: profile account and home. Incomplete: profile directories; later steps were not run.' \
+            "$scratch/err" || fail 'Wrong failure step for an unsafe profile directory.'
+        snapshot "$scratch/dir-after" "$dir_path" "$dir_home/target" \
+            "$dir_home/.ssh" "$dir_caller"
+        unchanged "$scratch/dir-before" "$scratch/dir-after" \
+            "Directory failure changed the object, target, caller, or SSH files: $dir_path"
+        case $dir_fault in
+            wrong-owner) rmdir "$dir_path" ;;
+            *) rm "$dir_path" ;;
+        esac
+    done
+    mv "$dir_home/saved" "$dir_path"
+done
+rmdir "$dir_home/workspace" "$dir_home/.config/opencode" "$dir_home/.config"
+expect 0 'retry with a regular caller workspace file' \
+    setup_as lap_unused_caller "$python_program" setup lap_output
+ssh_profile_dirs_ok lap_output
+record_stamp "$dir_caller/workspace" >"$scratch/caller-file-after"
+unchanged "$scratch/caller-file-before" "$scratch/caller-file-after" \
+    'Setup changed the caller workspace file.'
+[ ! -e "$dir_caller/.config/opencode" ] && [ ! -L "$dir_caller/.config/opencode" ] ||
+    fail 'Setup created an opencode directory for the caller.'
+key_ok lap_unused_caller
+client_config_ok lap_unused_caller lap_output
+authorization_ok lap_output "$caller_key.pub"
+authorization_ok lap_output "$dir_caller/.ssh/$caller_key_name.pub"
+ok 'unsafe profile directories, unchanged SSH data, and retry with a caller file'
 
 for dependency in ssh ssh-keygen; do
     wrap_command "$dependency" poison.sh
@@ -252,28 +326,21 @@ printf 'Invalid Places data.\n' >"$second_places"
 chmod 0000 "$second_places"
 snapshot "$scratch/places-before" /home/lap_second_caller/.local
 second_key=/home/lap_second_caller/.ssh/$caller_key_name
-second_workspace=/home/lap_second_caller/workspace
-[ ! -e "$second_workspace" ] && [ ! -L "$second_workspace" ] ||
-    fail 'The second caller workspace already exists.'
-snapshot "$scratch/root-workspace-before" /root/workspace
-snapshot "$scratch/profile-workspace-before" /home/work/workspace
+ssh_caller_dirs_absent /home/lap_second_caller
+ssh_caller_dirs_absent /root
+snapshot "$scratch/profile-dirs-before" /home/work/workspace /home/work/.config
 record_stamp "$caller_key" >"$scratch/private-before"
 expect 0 'plain setup with inaccessible Places' setup_as lap_second_caller \
     env XDG_DATA_HOME=/nonexistent "$python_program" setup work
 client_config_ok lap_second_caller work
 snapshot "$scratch/places-after" /home/lap_second_caller/.local
 unchanged "$scratch/places-before" "$scratch/places-after" 'Plain setup changed Places.'
-[ -d "$second_workspace" ] && [ ! -L "$second_workspace" ] ||
-    fail 'Setup did not create the second caller workspace.'
-equal "$(stat -c '%u:%g:%a' "$second_workspace")" \
-    "$(id -u lap_second_caller):$(id -g lap_second_caller):700" \
-    'The second caller workspace has wrong ownership or mode.'
-snapshot "$scratch/root-workspace-after" /root/workspace
-unchanged "$scratch/root-workspace-before" "$scratch/root-workspace-after" \
-    'Sudo setup created the workspace in root home.'
-snapshot "$scratch/profile-workspace-after" /home/work/workspace
-unchanged "$scratch/profile-workspace-before" "$scratch/profile-workspace-after" \
-    'Setup created the workspace in the profile home.'
+ssh_caller_dirs_absent /home/lap_second_caller
+ssh_caller_dirs_absent /root
+ssh_profile_dirs_ok work existing
+snapshot "$scratch/profile-dirs-after" /home/work/workspace /home/work/.config
+unchanged "$scratch/profile-dirs-before" "$scratch/profile-dirs-after" \
+    'Setup for another caller changed the profile directories.'
 key_ok lap_second_caller
 authorization_ok work "$caller_key.pub"
 authorization_ok work "$second_key.pub"
@@ -329,10 +396,8 @@ expect 0 'direct root setup' env -u SUDO_USER -u SUDO_UID -u SUDO_GID \
     "$python_program" setup lap_root_ssh
 key_ok root
 client_config_ok root lap_root_ssh
-[ -d /root/workspace ] && [ ! -L /root/workspace ] ||
-    fail 'Direct root setup did not create the root workspace.'
-equal "$(stat -c '%u:%g:%a' /root/workspace)" "0:0:700" \
-    'Direct root workspace has wrong ownership or mode.'
+ssh_profile_dirs_ok lap_root_ssh
+ssh_caller_dirs_absent /root
 authorization_ok lap_root_ssh "/root/.ssh/$caller_key_name.pub"
 personal_stamp >"$scratch/personal-after"
 unchanged "$scratch/personal-before" "$scratch/personal-after" 'Root setup changed personal keys.'
@@ -401,6 +466,7 @@ for ssh_fault in stage private authorization; do
         /usr/bin/python3 -I -B "$tests/fixtures/ssh-fault.py" \
         "$scratch/production/$program_name" "$ssh_fault" "$fault_profile"
     [ -s "/home/$fault_caller/fault-triggered" ] || fail 'The SSH fault did not run.'
+    ssh_profile_dirs_ok "$fault_profile"
     case $ssh_fault in
         stage)
             [ ! -e "$fault_key" ] && [ ! -e "$fault_key.pub" ] ||
@@ -463,7 +529,7 @@ expect fail 'SSH failure: public-workspace' setup_as "$fault_caller" \
     "$scratch/production/$program_name" public-workspace "$fault_profile"
 grep -Fq 'Caller private key is ready; public file step is incomplete.' "$scratch/err" ||
     fail 'The public-workspace failure did not report the incomplete public-file step.'
-grep -Fq 'Completed: profile account and home. Incomplete: caller key files; later steps were not run.' \
+grep -Fq 'Completed: profile account and home, profile directories. Incomplete: caller key files; later steps were not run.' \
     "$scratch/err" || fail 'The public-workspace failure did not report completed and incomplete steps.'
 grep -Fq 'Successful changes were retained for a safe retry.' "$scratch/err" ||
     fail 'The public-workspace failure did not report a safe retry.'

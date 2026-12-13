@@ -67,12 +67,18 @@ USAGE = """Usage: linux-agent-profile.py setup <profile>
        linux-agent-profile.py disown <profile>
        linux-agent-profile.py help
 
-setup   Prepare the account, caller workspace, SSH access, and SSH client files.
+setup   Prepare the profile account, directories, SSH access, and SSH client files.
 own     Register an existing regular local account without changing it.
 disown  Remove the record without changing the account or its files.
 
 Names must match [a-z][a-z0-9_-]{0,31}; root is not allowed.
 setup, own, and disown require root. Help also accepts -h and --help.
+
+Both setup modes prepare the profile account and home, then check SSH
+authorization. They create /home/<profile>/workspace and
+/home/<profile>/.config/opencode if missing, including the .config parent.
+New directories have mode 0700. Next, setup prepares the caller's key files,
+authorizes the key for the profile, and configures the caller's SSH client.
 
 Close Dolphin before Places changes. Run setup --dolphin with sudo from a
 non-root account to add a Places entry after account and SSH setup.
@@ -701,24 +707,52 @@ def check_caller_home(identity):
         return b""
 
 
-def ensure_caller_workspace(identity):
-    with user_home(identity, identity.home) as home_fd:
-        metadata = path_metadata("workspace", home_fd)
-        if metadata is None:
-            try:
-                os.mkdir("workspace", 0o700, dir_fd=home_fd)
-            except FileExistsError:
-                pass
-            else:
-                os.fsync(home_fd)
-            metadata = path_metadata("workspace", home_fd)
-        if metadata is None:
-            raise ProfileError("The caller workspace disappeared.")
-        with opened_directory("workspace", home_fd) as fd:
-            check_same_file(fd, metadata, "workspace")
-            if os.fstat(fd).st_uid != identity.uid:
-                raise ProfileError(f"workspace must be owned by {identity.name}.")
-    return b""
+@contextmanager
+def profile_directory(identity, parent_fd, parent, name):
+    path = f"{parent}/{name}"
+    try:
+        metadata = path_metadata(name, parent_fd)
+        created = metadata is None
+        if created:
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+            metadata = path_metadata(name, parent_fd)
+        if metadata is None or not stat.S_ISDIR(metadata.st_mode):
+            raise ProfileError(f"Expected a directory, not a file or link: {path}")
+        with opened_directory(name, parent_fd) as fd:
+            check_same_file(fd, metadata, path)
+
+            def checked_mode():
+                check_same_file(fd, path_metadata(name, parent_fd), path)
+                current = os.fstat(fd)
+                if current.st_uid != identity.uid:
+                    raise ProfileError(f"{path} must be owned by {identity.name}.")
+                return stat.S_IMODE(current.st_mode)
+
+            def check_directory():
+                mode = checked_mode()
+                if created and mode != 0o700:
+                    raise ProfileError(f"New directory must have mode 0700: {path}")
+
+            if created:
+                if checked_mode() != 0o700:
+                    os.fchmod(fd, 0o700)
+                os.fsync(parent_fd)
+            check_directory()
+            yield fd
+            check_directory()
+    except OSError as error:
+        raise ProfileError(f"{path}: {system_error(error)}") from error
+
+
+def ensure_profile_directories(identity):
+    home = os.fsdecode(identity.home)
+    with (
+        user_home(identity, home) as home_fd,
+        profile_directory(identity, home_fd, home, "workspace"),
+        profile_directory(identity, home_fd, home, ".config") as config_fd,
+        profile_directory(identity, config_fd, f"{home}/.config", "opencode"),
+    ):
+        return b""
 
 
 def check_user_file(metadata, name, identity):
@@ -1525,14 +1559,14 @@ def setup_profile(profiles_fd, profile, uid_range, caller):
         completed.append(step)
         step = "authorization preflight"
         run_as(identity, authorize_key, identity, profile, key)
+        step = "profile directories"
+        run_as(identity, ensure_profile_directories, identity)
+        completed.append(step)
         step = "caller key files"
         key = run_as(caller, caller_key, caller, True, key)
         completed.append(step)
         step = "profile SSH authorization"
         run_as(identity, authorize_key, identity, profile, key, True)
-        completed.append(step)
-        step = "caller workspace"
-        run_as(caller, ensure_caller_workspace, caller)
         completed.append(step)
         return identity, key
     except (ProfileError, OSError) as error:

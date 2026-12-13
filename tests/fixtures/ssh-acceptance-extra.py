@@ -204,21 +204,21 @@ def run_fault(fault, completed, incomplete, scratch, tests):
 def verify_fault_steps(tests, scratch):
     run_fault(
         "stage",
-        "profile account and home",
+        "profile account and home, profile directories",
         "caller key files",
         scratch,
         tests,
     )
     run_fault(
         "private",
-        "profile account and home",
+        "profile account and home, profile directories",
         "caller key files",
         scratch,
         tests,
     )
     run_fault(
         "authorization",
-        "profile account and home, caller key files",
+        "profile account and home, profile directories, caller key files",
         "profile SSH authorization",
         scratch,
         tests,

@@ -221,6 +221,7 @@ dolphin_capabilities() {
         fail 'Direct root removal left the SSH rule.'
     fi
     authorization_ok lap_d_root "/root/.ssh/$caller_key_name.pub"
+    dolphin_absent "$caller_home/workspace" "$caller_home/.config/opencode"
     before_record
     expect 1 'missing Dolphin' "$python_program" setup --dolphin "$profile"
     places_failure 'missing Dolphin' 'Dolphin and KF6 SFTP worker'
@@ -229,7 +230,8 @@ dolphin_capabilities() {
     new_account_ok "$profile"
     key_ok "$caller"
     authorization_ok "$profile" "$caller_key.pub"
-    [ -d "$caller_home/workspace" ] || fail 'Desktop failure prevented workspace setup.'
+    profile_directories_ok "$profile"
+    dolphin_absent "$caller_home/workspace" "$caller_home/.config/opencode"
     dolphin_config "$config" 1 /dev/null
     dolphin_rules "$caller_home" "$caller" "$profile"
     unchanged "$scratch/original.xbel" "$places" 'Missing Dolphin changed Places.'
@@ -493,6 +495,8 @@ dolphin_enroll() {
     grep -Fq "$places" "$scratch/out" || fail 'Missing Places path.'
     snapshot "$scratch/d-pet-after" /home/pet
     unchanged "$scratch/d-pet-before" "$scratch/d-pet-after" 'Setup used the wrong home.'
+    profile_directories_ok "$profile"
+    dolphin_absent "$caller_home/workspace" "$caller_home/.config/opencode"
     dolphin_entry "$profile" "$caller_home"
     dolphin_rules "$caller_home" "$caller" "$profile"
     dolphin_config "$config" 0 "$scratch/d-config"
@@ -626,7 +630,17 @@ dolphin_lifecycle() {
     expect 0 'own enrolled profile' "$python_program" own "$profile"
     snapshot "$scratch/d-track-after" "$caller_home" "/home/$profile"
     unchanged "$scratch/d-track-before" "$scratch/d-track-after" 'Tracking changed Dolphin data.'
-    expect 0 'enroll second profile' "$python_program" setup --dolphin "$other"
+    dolphin_absent "$caller_home/workspace" "$caller_home/.config/opencode"
+    printf 'keep caller data\n' >"$caller_home/workspace"
+    chown "$caller:$caller" "$caller_home/workspace"
+    record_stamp "$caller_home/workspace" >"$scratch/d-workspace-before"
+    expect 0 'enroll second profile with a caller workspace file' \
+        "$python_program" setup --dolphin "$other"
+    profile_directories_ok "$other"
+    record_stamp "$caller_home/workspace" >"$scratch/d-workspace-after"
+    unchanged "$scratch/d-workspace-before" "$scratch/d-workspace-after" \
+        'Dolphin setup changed the caller workspace file.'
+    dolphin_absent "$caller_home/.config/opencode"
     dolphin_entry "$other" "$caller_home"
     dolphin_rules "$caller_home" "$caller" "$other" "$profile"
     record_stamp "$config" >"$scratch/d-parent-after"

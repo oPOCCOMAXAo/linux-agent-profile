@@ -248,6 +248,16 @@ account_ok() {
         "$account_uid:$account_gid:700" 'Wrong home metadata.'
 }
 
+profile_directories_ok() {
+    profile_ids=$(id -u "$1"):$(id -g "$1")
+    for profile_dir in "/home/$1/workspace" "/home/$1/.config" "/home/$1/.config/opencode"; do
+        [ -d "$profile_dir" ] && [ ! -L "$profile_dir" ] ||
+            fail "Expected a profile directory: $profile_dir"
+        equal "$(stat -c '%u:%g:%a' "$profile_dir")" "$profile_ids:700" \
+            "Wrong profile directory owner, group, or mode: $profile_dir"
+    done
+}
+
 new_account_ok() {
     account_ok "$1"
     equal "$(id -gn "$1")" "$1" 'The primary group is not private.'
@@ -352,6 +362,8 @@ plain_places=$caller_home/.local/share/user-places.xbel
 [ -s "$ssh_public/keygen-audit" ] || fail 'Caller key operations were not checked.'
 new_account_ok work
 new_account_ok pet
+profile_directories_ok work
+profile_directories_ok pet
 [ "$(id -u work)" != "$(id -u pet)" ] || fail 'Duplicate profile UIDs.'
 [ "$(id -g work)" != "$(id -g pet)" ] || fail 'Duplicate profile GIDs.'
 for directory in "$state" "$profiles"; do
@@ -363,12 +375,26 @@ printf 'keep nested ownership and mode\n' >/home/work/nested/keep
 chown -R nobody:nogroup /home/work/nested
 chmod 0751 /home/work/nested
 chmod 0640 /home/work/nested/keep /home/work/keep
+for profile_dir in /home/work/workspace /home/work/.config/opencode; do
+    printf 'keep profile data\n' >"$profile_dir/keep"
+    chown work:work "$profile_dir/keep"
+    chmod 0640 "$profile_dir/keep"
+    chmod 0750 "$profile_dir"
+done
+chmod 0755 /home/work/.config
 snapshot "$scratch/before" /home "$state"
 expect 0 'repeat work setup' "$python_program" setup work
 expect 0 'repeat pet setup' "$python_program" setup pet
 snapshot "$scratch/after" /home "$state"
 unchanged "$scratch/before" "$scratch/after" 'Repeat setup changed stable data.'
 ok 'fresh-state concurrent initialization, new profiles, and unchanged repeat setup'
+
+rmdir /home/pet/workspace /home/pet/.config/opencode
+chmod 2750 /home/pet/.config
+expect 0 'repair missing profile directories' "$python_program" setup pet
+equal "$(stat -c %a /home/pet/.config)" 2750 'Setup changed the setgid parent.'
+chmod 00700 /home/pet/.config
+profile_directories_ok pet
 
 snapshot "$scratch/nested-before" /home/work/nested
 chown root:root /home/work
@@ -380,6 +406,7 @@ unchanged "$scratch/nested-before" "$scratch/nested-after" 'Recursive home repai
 mv /home/work "$scratch/saved-work-home"
 expect 0 'missing managed home' "$python_program" setup work
 account_ok work
+profile_directories_ok work
 [ -f "$scratch/saved-work-home/keep" ] || fail 'Existing data was removed.'
 for password in empty usable; do
     case $password in
@@ -435,6 +462,7 @@ unchanged "$scratch/own-before" "$scratch/own-after" 'Repeat own changed account
 tar --sort=name -cf "$scratch/old-home.tar" /srv/lap-existing-home 2>/dev/null
 expect 0 'setup after own' "$python_program" setup lap_existing
 account_ok lap_existing
+profile_directories_ok lap_existing
 equal "$(id -u lap_existing):$(id -g lap_existing)" "$existing_uid:$existing_gid" \
     'Setup changed the registered identity.'
 equal "$(id -G lap_existing)" "$existing_groups" 'Setup changed supplementary groups.'

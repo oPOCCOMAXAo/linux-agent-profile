@@ -20,7 +20,12 @@ sudo ./scripts/linux-agent-profile.py own pet
 
 Repeated setup keeps account IDs and existing profile files, and repairs profile settings. It also manages the SSH key files described below. `own` registers an existing regular local account by creating a tracking record. It does not run setup or change account settings or home files. `disown` removes only the tracking record. It does not delete the account, its data, or SSH keys, and it does not revoke SSH access. After disown, run `own` before setup.
 
-Both `setup` and `setup --dolphin` require the profile account and home, the caller's key pair, profile SSH authorization, and the caller's SSH client configuration. Both create `~/workspace` in the caller's home if absent. Only `setup --dolphin` then adds a Dolphin Places bookmark. Neither `own` nor `disown` changes client settings or bookmarks.
+Both `setup` and `setup --dolphin` perform the same account and SSH setup. After the initial preflights, each prepares the profile account and home, checks profile SSH authorization without writing it, creates the profile directories below if they are missing, prepares the caller's key files, writes profile SSH authorization, and configures the caller's SSH client.
+
+- `/home/<profile>/workspace`
+- `/home/<profile>/.config/opencode`
+
+Setup creates missing directories with mode `0700`, including `.config` when needed. It preserves existing directories and files. Neither setup mode checks or creates `~/workspace` or `~/.config/opencode` in the caller's home; both paths remain untouched. Only `setup --dolphin` then adds a Dolphin Places bookmark. Neither `own` nor `disown` changes client settings or bookmarks.
 
 ## Part 2: Local SSH login
 
@@ -151,7 +156,7 @@ Setup accepts a limited subset of SSH client settings. Valid OpenSSH files can f
 
 ### Setup checks and failures
 
-Close applications that can write SSH settings. Both setup modes require SSH client preflight **after** account, key, authorization, and workspace setup. It checks the caller's paths, files, key, and proposed settings against client policy before writing either client file. A policy diagnostic identifies the source and, when available, the line and directive. Review that source locally. Do not share unredacted settings, weaken policy, or edit managed sections.
+Close applications that can write SSH settings. Both setup modes run SSH client preflight **after** account, key, authorization, and profile directory setup. It checks the caller's paths, files, key, and proposed settings against client policy before writing either client file. A policy diagnostic identifies the source and, when available, the line and directive. Review that source locally. Do not share unredacted settings, weaken policy, or edit managed sections.
 
 Check the reported completed and incomplete steps. Setup retains completed work. If account creation stopped before registration, inspect the account before you use `own`. If SSH client preflight fails, authorization can already be active. A later failure can leave only the rules file updated, or both files updated if final checks fail. The optional desktop step rechecks SSH settings before writing Places. A desktop failure does not roll back SSH.
 
